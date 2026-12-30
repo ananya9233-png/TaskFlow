@@ -20,10 +20,6 @@ Render hosts both the website and the API. The first visit after a period of ina
 
 AI planning and email reminders require a verified account.
 
-![TaskFlow dashboard showing task progress and upcoming deadlines](docs/dashboard.png)
-
-[Kanban board](docs/board.png) · [Mobile dark mode](docs/mobile.png)
-
 ## Built with
 
 HTML, CSS, JavaScript, Node.js, Express, Firebase Firestore, Google Identity Services, Gemini, and the Gmail API.
