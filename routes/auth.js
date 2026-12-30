@@ -1,81 +1,69 @@
-const express = require("express");
-const router = express.Router();
+﻿const router = require("express").Router();
 const bcrypt = require("bcryptjs");
-const jwt = require("jsonwebtoken");
 const db = require("../config/firebase");
-
-// REGISTER
-router.post("/register", async (req, res) => {
-  try {
-    const { name, email, password } = req.body;
-
-    if (!name || !email || !password) {
-      return res.status(400).json({ message: "All fields are required" });
-    }
-
-    // check if user already exists  ← this is in the right place now
-    const existing = await db.collection("users")
-      .where("email", "==", email).get();
-
-    if (!existing.empty) {
-      return res.status(400).json({ message: "User already exists" });
-    }
-
-    const hashedPassword = await bcrypt.hash(password, 10);
-
-    const userRef = await db.collection("users").add({
-      name,
+const {
+  normalize,
+  validEmail,
+  validPassword,
+  limit,
+  matches,
+  withEmail,
+  session,
+} = require("../accounts");
+router.post("/register", limit(6), async (req, res) => {
+  const { name, password } = req.body || {},
+    email = normalize(req.body?.email);
+  if (
+    typeof name !== "string" ||
+    !name.trim() ||
+    !validEmail(email) ||
+    !validPassword(password)
+  )
+    return res
+      .status(400)
+      .json({
+        message:
+          "Enter a name, valid email and a password of at least 12 characters and at most 72 UTF-8 bytes.",
+      });
+  const ref = db.collection("users").doc(),
+    hash = await bcrypt.hash(password, 10);
+  const created = await withEmail(db, email, (tx, docs) => {
+    if (docs.length) return false;
+    tx.create(ref, {
       email,
-      password: hashedPassword,
-      createdAt: new Date()
+      name: name.trim(),
+      password: hash,
+      createdAt: new Date(),
     });
-
-    res.status(201).json({ success: true, message: "Account created successfully", userId: userRef.id });
-
-  } catch (error) {
-    console.log(error);
-    res.status(500).json({ message: "Error registering user" });
-  }
-});
-
-// LOGIN
-router.post("/login", async (req, res) => {
-  try {
-    const { email, password } = req.body;
-
-    const snapshot = await db.collection("users")
-      .where("email", "==", email).get();
-
-    if (snapshot.empty) {
-      return res.status(400).json({ message: "Invalid email or password" });
-    }
-
-    const userDoc = snapshot.docs[0];
-    const user = userDoc.data();
-
-    const isMatch = await bcrypt.compare(password, user.password);
-    if (!isMatch) {
-      return res.status(400).json({ message: "Invalid email or password" });
-    }
-
-    const token = jwt.sign(
-      { id: userDoc.id, email: user.email, name: user.name },
-      process.env.JWT_SECRET,
-      { expiresIn: "24h" }
-    );
-
-    // frontend needs token + user object  ← this was missing before
-    res.json({
+    return true;
+  });
+  if (!created) return res.status(400).json({ message: "User already exists" });
+  res
+    .status(201)
+    .json({
       success: true,
-      message: "Login successful",
-      token,
-      user: { id: userDoc.id, name: user.name, email: user.email }
+      message: "Account created successfully",
+      userId: ref.id,
     });
-
-  } catch (error) {
-    console.log(error);
-    res.status(500).json({ message: "Error logging in" });
-  }
 });
-
+router.post("/login", limit(12), async (req, res) => {
+  const { email: raw, password } = req.body || {},
+    email = normalize(raw);
+  const invalid = () =>
+    res.status(400).json({ message: "Invalid email or password" });
+  if (!email || typeof password !== "string") return invalid();
+  const docs = await matches(db, email);
+  const hits = [];
+  for (const d of docs) {
+    const hash = d.data().password;
+    if (typeof hash === "string" && (await bcrypt.compare(password, hash)))
+      hits.push(d);
+  }
+  const exact = hits.filter((d) => d.data().email.trim() === raw.trim());
+  const [doc] = hits.length === 1 ? hits : exact.length === 1 ? exact : [];
+  if (!doc) return invalid();
+  session(res, doc.id, doc.data());
+});
+router.post("/google", limit(15), require("./google"));
+router.post("/demo", limit(5), require("../demo").create);
 module.exports = router;

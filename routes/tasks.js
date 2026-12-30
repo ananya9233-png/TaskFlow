@@ -1,119 +1,150 @@
-const express = require("express");
-const router = express.Router();
-const verifyToken = require("../middleware/authMiddleware");
+﻿const router = require("express").Router();
 const db = require("../config/firebase");
-
-// CREATE
-router.post("/", verifyToken, async (req, res) => {
-  try {
-    const { title, description, priority, dueDate } = req.body;
-
-    if (!title) {
-      return res.status(400).json({ message: "Task title required" });
+const tasks = () => db.collection("tasks");
+router.use(require("../middleware/authMiddleware"));
+router.use((req, res, next) => {
+  if (req.user.demo && req.body?.remind)
+    return res.status(403).json({ message: "Email is unavailable in demos." });
+  next();
+});
+function validate(ok) {
+  if (!ok)
+    throw Object.assign(new Error("Invalid task fields"), { status: 400 });
+}
+function fields(b, old) {
+  const data = { updatedAt: new Date() };
+  for (const [key, max] of Object.entries({
+    title: 180,
+    description: 5000,
+    category: 40,
+  })) {
+    if (key in b) {
+      validate(typeof b[key] === "string" && b[key].length <= max);
+      data[key] = b[key].trim();
     }
-
-    await db.collection("tasks").add({
-      title,
-      description: description || "",
-      priority: priority || "medium",
-      dueDate: dueDate ? new Date(dueDate) : null,
-      completed: false,
-      userId: req.user.id,       // ← changed from user: email
-      userEmail: req.user.email,
-      createdAt: new Date(),
-      updatedAt: new Date()
+  }
+  if (!old || "title" in b) validate(data.title);
+  for (const [key, choices] of Object.entries({
+    priority: ["low", "medium", "high"],
+    status: ["todo", "doing", "done"],
+    repeat: ["none", "daily", "weekly"],
+  })) {
+    if (key in b) {
+      validate(choices.includes(b[key]));
+      data[key] = b[key];
+    }
+  }
+  if ("dueDate" in b) {
+    const d = b.dueDate ? new Date(b.dueDate) : null;
+    validate(
+      !d || (Number.isFinite(+d) && d.toISOString().slice(0, 10) === b.dueDate),
+    );
+    data.dueDate = d;
+  }
+  if ("subtasks" in b) {
+    validate(Array.isArray(b.subtasks) && b.subtasks.length <= 50);
+    data.subtasks = b.subtasks.map((s) => {
+      validate(
+        typeof s?.title === "string" && s.title.trim() && s.title.length <= 180,
+      );
+      return { title: s.title.trim(), done: s.done === true };
     });
-
-    res.status(201).json({ success: true, message: "Task created successfully" });
-
-  } catch (error) {
-    console.log(error);
-    res.status(500).json({ message: "Error creating task" });
   }
-});
-
-// GET ALL
-router.get("/", verifyToken, async (req, res) => {
-  try {
-    const snapshot = await db.collection("tasks")
-      .where("userId", "==", req.user.id)   // ← changed from user: email
-      .get();
-
-    const tasks = snapshot.docs.map(doc => ({
-      id: doc.id,
-      ...doc.data()
-    }));
-
-    res.json({ success: true, tasks });      // ← frontend expects { tasks: [] }
-
-  } catch (error) {
-    console.log(error);
-    res.status(500).json({ message: "Error fetching tasks" });
-  }
-});
-
-// GET ONE
-router.get("/:id", verifyToken, async (req, res) => {
-  try {
-    const taskDoc = await db.collection("tasks").doc(req.params.id).get();
-
-    if (!taskDoc.exists) {
-      return res.status(404).json({ message: "Task not found" });
+  for (const k of ["deleted", "remind", "completed"])
+    if (k in b) {
+      validate(typeof b[k] === "boolean");
+      data[k] = b[k];
     }
-
-    res.json({ success: true, task: { id: taskDoc.id, ...taskDoc.data() } });
-
-  } catch (error) {
-    console.log(error);
-    res.status(500).json({ message: "Error fetching task" });
+  if (!old || "status" in b || "completed" in b) {
+    data.status = b.status || (b.completed ? "done" : "todo");
+    data.completed = data.status === "done";
+    data.completedAt = data.completed
+      ? (old?.completed && old.completedAt) || new Date()
+      : null;
   }
+  const oldDate = old?.dueDate?.toDate?.() || old?.dueDate;
+  if (
+    ("dueDate" in b && Number(data.dueDate) !== Number(oldDate)) ||
+    ("remind" in b && data.remind !== old?.remind)
+  )
+    data.remindedAt = null;
+  const merged = { ...old, ...data };
+  validate(
+    merged.dueDate ||
+      (!merged.remind && (!merged.repeat || merged.repeat === "none")),
+  );
+  return data;
+}
+router.get("/", async (req, res) => {
+  const result = await tasks().where("userId", "==", req.user.id).get();
+  res.json({
+    success: true,
+    tasks: result.docs.map((d) => ({ ...d.data(), id: d.id })),
+  });
 });
-
-// UPDATE
-router.put("/:id", verifyToken, async (req, res) => {
-  try {
-    const taskRef = db.collection("tasks").doc(req.params.id);
-    const taskDoc = await taskRef.get();
-
-    if (!taskDoc.exists) {
+router.post("/", async (req, res) => {
+  const data = fields(req.body || {});
+  const ref = await tasks().add({
+    priority: "medium",
+    description: "",
+    dueDate: null,
+    createdAt: new Date(),
+    userId: req.user.id,
+    userEmail: req.user.email,
+    ...data,
+  });
+  res.status(201).json({ success: true, id: ref.id });
+});
+router
+  .route("/:id")
+  .all(async (req, res, next) => {
+    const ref = tasks().doc(req.params.id),
+      snap = await ref.get();
+    if (!req.user.id || !snap.exists || snap.data().userId !== req.user.id)
       return res.status(404).json({ message: "Task not found" });
-    }
-
-    const { title, description, completed, priority, dueDate } = req.body;
-
-    const updates = { updatedAt: new Date() };
-    if (title !== undefined)       updates.title = title;
-    if (description !== undefined) updates.description = description;
-    if (completed !== undefined)   updates.completed = completed;
-    if (priority !== undefined)    updates.priority = priority;
-    if (dueDate !== undefined)     updates.dueDate = dueDate ? new Date(dueDate) : null;
-
-    await taskRef.update(updates);
-    res.json({ success: true, message: "Task updated successfully" });
-
-  } catch (error) {
-    console.log(error);
-    res.status(500).json({ message: "Error updating task" });
-  }
-});
-
-// DELETE
-router.delete("/:id", verifyToken, async (req, res) => {
-  try {
-    const taskRef = db.collection("tasks").doc(req.params.id);
-    const taskDoc = await taskRef.get();
-
-    if (!taskDoc.exists) {
-      return res.status(404).json({ message: "Task not found" });
-    }
-
-    await taskRef.delete();
-    res.json({ success: true, message: "Task deleted successfully" });
-
-  } catch (error) {
-    console.log(error);
-    res.status(500).json({ message: "Error deleting task" });
-  }
-});
-
+    req.task = snap.data();
+    req.ref = ref;
+    req.version = snap.updateTime;
+    next();
+  })
+  .get((req, res) =>
+    res.json({ success: true, task: { ...req.task, id: req.ref.id } }),
+  )
+  .put(async (req, res) => {
+    const old = req.task,
+      data = fields(req.body || {}, old),
+      merged = { ...old, ...data };
+    if (
+      !old.completed &&
+      data.completed &&
+      ["daily", "weekly"].includes(merged.repeat) &&
+      !old.nextId
+    ) {
+      const date = merged.dueDate.toDate?.() || new Date(merged.dueDate);
+      date.setUTCDate(date.getUTCDate() + (merged.repeat === "daily" ? 1 : 7));
+      const batch = db.batch(),
+        next = tasks().doc();
+      batch.create(next, {
+        ...merged,
+        createdAt: new Date(),
+        dueDate: date,
+        completed: false,
+        status: "todo",
+        completedAt: null,
+        remindedAt: null,
+        subtasks: (merged.subtasks || []).map((s) => ({ ...s, done: false })),
+      });
+      batch.update(
+        req.ref,
+        { ...data, nextId: next.id },
+        { lastUpdateTime: req.version },
+      );
+      await batch.commit();
+    } else await req.ref.update(data, { lastUpdateTime: req.version });
+    res.json({ success: true });
+  })
+  .delete(async (req, res) => {
+    await req.ref.delete({ lastUpdateTime: req.version });
+    res.json({ success: true });
+  });
 module.exports = router;
